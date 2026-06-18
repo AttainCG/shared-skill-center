@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# sync-skill — 共享技能中心核心工具
+# 一步安装技能到所有 Agent 框架（Hermes + Codex + Claude + Cursor + Copilot + OpenClaw 等）
+#
+# 用法:
+#   sync-skill <技能名> <URL>          — 下载 SKILL.md 并打通所有框架
+#   sync-skill <技能名> <本地文件>     — 用本地 SKILL.md 并打通
+#   sync-skill --link <技能名>         — 为已有共享技能创建缺失的 Junction
+#   sync-skill --list                  — 列出共享技能和打通状态
+#   sync-skill --repair                — 修复所有断开的 Junction
+#   sync-skill --unlink-all            — 还原所有 Junction 为独立副本（卸载前用）
+#
+# 开源地址: https://github.com/<你的用户名>/shared-skill-center
+
+SHARED_DIR="$HOME/.shared-skills"
+
+# ===== 在此处添加/删除框架路径 =====
+FRAMEWORKS=(
+  "$HOME/AppData/Local/hermes/skills"        # Hermes Agent
+  "$HOME/.agents/skills"                      # Codex CLI
+  "$HOME/.claude/skills"                      # Claude Code
+  "$HOME/.cursor/skills"                      # Cursor
+  "$HOME/.copilot/skills"                     # GitHub Copilot
+  "$HOME/.openclaw/skills"                    # OpenClaw
+  # 自定义:
+  # "$HOME/.windsurf/skills"
+)
+
+# ===== Hermes 分类映射 =====
+# 新增 Hermes 技能时在这里添加分类
+declare -A HERMES_CATEGORY
+HERMES_CATEGORY["officecli"]="productivity"
+# HERMES_CATEGORY["my-tool"]="devops"
+
+# ===== 工具函数 =====
+
+to_win_path() {
+  cygpath -w "$1" 2>/dev/null || echo "$1" | sed 's|^/\([a-zA-Z]\)/|\1:/|' | sed 's|/|\\|g'
+}
+
+create_junction() {
+  local target="$1"
+  local source="$2"
+  if [ -d "$target" ]; then
+    if [ -L "$target" ]; then
+      # 检查是否指向正确
+      local current_target
+      current_target=$(readlink "$target" 2>/dev/null || echo "")
+      [ "$current_target" = "$source" ] && return 0
+      rm -f "$target"
+    else
+      # 有真实目录，备份后替换
+      mv "$target" "${target}.bak" 2>/dev/null
+    fi
+  fi
+  local win_target
+  win_target=$(to_win_path "$target")
+  local win_source
+  win_source=$(to_win_path "$source")
+  powershell.exe -Command "New-Item -ItemType Junction -Path '$win_target' -Target '$win_source' -Force" > /dev/null 2>&1
+  if [ -L "$target" ]; then
+    echo "  ✅ $(basename "$(dirname "$target")")/$(basename "$target")"
+    return 0
+  else
+    echo "  ❌ $target (创建失败)"
+    return 1
+  fi
+}
+
+get_framework_name() {
+  local path="$1"
+  if [[ "$path" == *"AppData/Local/hermes"* ]]; then echo "hermes"
+  elif [[ "$path" == *".agents"* ]]; then echo "codex"
+  elif [[ "$path" == *".claude"* ]]; then echo "claude"
+  elif [[ "$path" == *".cursor"* ]]; then echo "cursor"
+  elif [[ "$path" == *".copilot"* ]]; then echo "copilot"
+  elif [[ "$path" == *".openclaw"* ]]; then echo "openclaw"
+  else basename "$(dirname "$path")" | sed 's/^\.//'
+  fi
+}
+
+get_framework_target() {
+  local framework="$1"
+  local name="$2"
+  if [[ "$framework" == *"AppData/Local/hermes/skills" ]]; then
+    local cat="${HERMES_CATEGORY[$name]}"
+    if [ -n "$cat" ]; then
+      echo "$framework/$cat/$name"
+      return 0
+    fi
+    return 1
+  else
+    echo "$framework/$name"
+    return 0
+  fi
+}
+
+# ===== 子命令 =====
+
+install_skill() {
+  local name="$1"
+  local src="$2"
+  local target_dir="$SHARED_DIR/$name"
+  mkdir -p "$target_dir"
+
+  if echo "$src" | grep -qE '^https?://'; then
+    echo "📥 从 $src 下载 SKILL.md ..."
+    curl -fsSL "$src" -o "$target_dir/SKILL.md" || {
+      echo "❌ 下载失败"
+      exit 1
+    }
+  elif [ -f "$src" ]; then
+    cp "$src" "$target_dir/SKILL.md"
+  else
+    echo "❌ 无效来源: $src"
+    exit 1
+  fi
+
+  if [ ! -f "$target_dir/SKILL.md" ]; then
+    echo "❌ SKILL.md 复制失败"
+    exit 1
+  fi
+
+  echo "✅ 已存入: $target_dir"
+  link_skill "$name"
+}
+
+link_skill() {
+  local name="$1"
+  local source="$SHARED_DIR/$name"
+  local count=0
+  local total=${#FRAMEWORKS[@]}
+  local found_total=$total
+
+  if [ ! -d "$source" ]; then
+    echo "❌ 共享技能不存在: $source"
+    exit 1
+  fi
+
+  echo "🔗 打通 $name 到各框架..."
+  for framework in "${FRAMEWORKS[@]}"; do
+    local target
+    target=$(get_framework_target "$framework" "$name")
+    if [ $? -ne 0 ]; then
+      echo "  ⚠️  Hermes: 未设置 $name 的分类，跳过"
+      ((found_total--))
+      continue
+    fi
+    create_junction "$target" "$source" && ((count++))
+  done
+
+  echo "📊 打通 $count/$found_total 个框架"
+}
+
+list_skills() {
+  echo "📋 共享中心: $SHARED_DIR"
+  local any=0
+  for skill in "$SHARED_DIR"/*/; do
+    [ ! -d "$skill" ] && continue
+    local name
+    name=$(basename "$skill")
+    [ "$name" = "$(basename "$SHARED_DIR")" ] && continue
+    any=1
+    echo ""
+    echo "  📄 $name"
+    for framework in "${FRAMEWORKS[@]}"; do
+      local fname
+      fname=$(get_framework_name "$framework")
+      local target
+      target=$(get_framework_target "$framework" "$name" 2>/dev/null) || target=""
+      if [ -n "$target" ] && [ -L "$target" ] && [ -e "$target" ]; then
+        echo "      ✅ $fname"
+      elif [ -n "$target" ] && [ -d "$target" ] && [ ! -L "$target" ]; then
+        echo "      ⏳ $fname (独立副本)"
+      elif [ -n "$target" ] && [ -L "$target" ]; then
+        echo "      ❌ $fname (Junction 断开)"
+      else
+        echo "      ⬜ $fname"
+      fi
+    done
+  done
+  [ $any -eq 0 ] && echo "  (暂无共享技能)"
+  echo ""
+}
+
+repair_junctions() {
+  echo "🔧 修复断开的 Junction..."
+  local repaired=0
+  for skill in "$SHARED_DIR"/*/; do
+    [ ! -d "$skill" ] && continue
+    local name
+    name=$(basename "$skill")
+    [ "$name" = "$(basename "$SHARED_DIR")" ] && continue
+    for framework in "${FRAMEWORKS[@]}"; do
+      local target
+      target=$(get_framework_target "$framework" "$name") || continue
+      if [ -L "$target" ] && [ ! -e "$target" ]; then
+        echo "  修复: $target"
+        rm -f "$target"
+        create_junction "$target" "$skill"
+        ((repaired++))
+      fi
+    done
+  done
+  echo "✅ 修复 $repaired 个断开 Junction"
+}
+
+unlink_all() {
+  echo "⚠️  还原所有 Junction 为独立副本..."
+  for skill in "$SHARED_DIR"/*/; do
+    [ ! -d "$skill" ] && continue
+    local name
+    name=$(basename "$skill")
+    [ "$name" = "$(basename "$SHARED_DIR")" ] && continue
+    for framework in "${FRAMEWORKS[@]}"; do
+      local target
+      target=$(get_framework_target "$framework" "$name") || continue
+      if [ -L "$target" ]; then
+        rm -f "$target"
+        cp -r "$SHARED_DIR/$name" "$target"
+        echo "  💾 $target ← 独立副本"
+      fi
+    done
+  done
+  echo "✅ 已全部还原为独立副本"
+}
+
+# ===== 主入口 =====
+
+case "${1:-}" in
+  --list|-l)
+    list_skills
+    ;;
+  --repair|-r)
+    repair_junctions
+    ;;
+  --link)
+    [ -z "$2" ] && { echo "用法: sync-skill --link <技能名>"; exit 1; }
+    link_skill "$2"
+    ;;
+  --unlink-all)
+    unlink_all
+    ;;
+  *)
+    if [ -z "$1" ] || [ -z "$2" ]; then
+      echo "用法:"
+      echo "  sync-skill <技能名> <URL|本地文件>   安装新技能"
+      echo "  sync-skill --list                   查看状态"
+      echo "  sync-skill --link  <技能名>         补齐链接"
+      echo "  sync-skill --repair                 修复断开"
+      echo "  sync-skill --unlink-all             还原为独立副本"
+      exit 1
+    fi
+    install_skill "$1" "$2"
+    ;;
+esac
